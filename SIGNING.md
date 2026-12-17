@@ -5,7 +5,7 @@ Published APKs use the fixed `flclash-special-release` key and retain the applic
 Its SHA-256 fingerprint is:
 
 ```text
-0f0d56829143784914877c49aba73132ed176db5270acab7b338e4c470cf3835
+d6e4564a7a4ac9e36494baf63547effa414525167007e9a3e643a309c3529f83
 ```
 
 The private PKCS12 keystore and its password are stored separately in the repository's
@@ -21,6 +21,8 @@ and each release includes `SIGNING_CERTIFICATE_SHA256`. Signing files are remove
 when validation fails. Upstream synchronization stops on source conflicts so Gradle
 signing changes cannot silently replace the fork's configuration.
 
-Versions signed with the earlier temporary debug keys require exporting configuration
-and reinstalling once to switch to this fixed signer. Subsequent versions signed with
-this key can update the installed app normally.
+This fork uses a new long-term key starting with the 0.9.6 special edition.
+For an installation signed by the previous publisher or a debug key, export your
+configuration and confirm the backup is accessible outside the app before uninstalling.
+Install the new APK, then import the backup. Subsequent builds signed with this
+key can update the app in place.

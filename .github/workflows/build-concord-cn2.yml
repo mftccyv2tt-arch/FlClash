@@ -104,7 +104,7 @@ jobs:
         run: |
           set -euo pipefail
           sed -i 's/build_assets: true/build_assets: false/' pubspec.yaml
-          flutter test test/features/custom_profile_views_test.dart test/core/api/contract_test.dart test/models/config_test.dart test/models/custom_protocols_test.dart test/providers/custom_import_test.dart test/providers/custom_state_test.dart
+          flutter test test/features/custom_profile_views_test.dart test/core/api/contract_test.dart test/models/config_test.dart test/models/custom_protocols_test.dart test/providers/custom_import_test.dart test/providers/custom_state_test.dart test/common/app_update_test.dart test/common/request_test.dart test/common/release_asset_test.dart test/common/release_version_test.dart
 
   android:
     name: Android arm64 APK
@@ -262,4 +262,4 @@ jobs:
           fi
           gh release create "$tag" dist/*.apk dist/*-windows-amd64-setup.exe dist/SHA256SUMS dist/SIGNING_CERTIFICATE_SHA256 \
             "${flags[@]}" --title "$title" \
-            --notes '基于 FlClash v0.9.6 正式版，Concord 原生支持 QyProxy/CN2、CMCC、UU SNI 和 VK S6。Android arm64 APK 保留原包名和固定签名，Windows x64 提供 EXE 安装包。已通过模拟节点测试，真机和实际节点互通尚未验证。'
+            --notes '基于 FlClash v0.9.6 正式版，Concord 原生支持 QyProxy/CN2、CMCC、UU SNI 和 VK S6。Windows x64 提供 EXE 安装包。Android arm64 沿用包名，改用本仓库新的长期签名。从原仓库版本或调试版迁移时，请先导出配置，确认备份保存在应用外，再卸载旧版、安装新版并导入配置。已通过模拟节点测试，真机和实际节点互通尚未验证。'
