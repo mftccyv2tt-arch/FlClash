@@ -2,7 +2,7 @@ name: Build Concord special edition
 
 on:
   push:
-    branches: [main, codex/concord-cn2]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
