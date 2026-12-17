@@ -1,8 +1,8 @@
 diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
-index 30c7a31..8cba1a1 100644
+index 4de5367..e75b3da 100644
 --- a/.agents/reference-choices.md
 +++ b/.agents/reference-choices.md
-@@ -1956,3 +1956,22 @@ tunables. `module::*` covers every constant in that module and its submodules th
+@@ -2064,3 +2064,22 @@ tunables. `module::*` covers every constant in that module and its submodules th
  | `proxy::server::shadowquic::crypto::*` | RFC 8446 §6 alerts decrypt_error = 51 and internal_error = 80; RFC 9001 §5.3 QUIC AEAD 12-byte IV and 16-byte tag; RFC 9000 §15 QUIC v1 = 0x00000001; RFC 9000 §18.2 transport parameter IDs (`0x00`, `0x0f`) |
  | `proxy::server::shadowquic::forwarder::MAX_DCID_LEN`, `proxy::server::shadowquic::forwarder::MIN_DCID_LEN`, `proxy::server::shadowquic::forwarder::MIN_QUIC_INITIAL_LEN`, `proxy::server::shadowquic::forwarder::QUIC_V1_BYTES` | RFC 9000 §7.2 / §17.2 Initial DCID 8..=20 bytes; RFC 9000 §14.1 minimum 1200-byte Initial datagram; RFC 9000 §15 QUIC v1 version bytes `[0, 0, 0, 1]` |
  | `platform::mem::process_memory_footprint::REV1_COUNT`, `platform::mem::process_memory_footprint::TASK_VM_INFO` | Apple `<mach/task_info.h>` `TASK_VM_INFO = 22` and `TASK_VM_INFO_REV1_COUNT` (`size_of::<TaskVmInfoRev1>() / size_of::<u32>()`, `sing` `v0.9.7` `common/memory/memory_darwin.go:40-46`) |
@@ -26,10 +26,10 @@ index 30c7a31..8cba1a1 100644
 +
 +Fixtures preserve the independently checked synthetic wire vectors of that commit.
 diff --git a/Cargo.lock b/Cargo.lock
-index d1e5753..130c8e8 100644
+index 5dba21b..081e10c 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1370,6 +1370,7 @@ name = "concord-proxy"
+@@ -1392,6 +1392,7 @@ name = "concord-proxy"
  version = "0.1.0"
  dependencies = [
   "aes",
@@ -38,10 +38,10 @@ index d1e5753..130c8e8 100644
   "argon2",
   "async-trait",
 diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
-index 2d78416..6d725f4 100644
+index 7b99a99..7e25e28 100644
 --- a/THIRD_PARTY_NOTICES.md
 +++ b/THIRD_PARTY_NOTICES.md
-@@ -170,3 +170,11 @@ https://www.mozilla.org/MPL/2.0/ and in the `LICENSE` file of https://github.com
+@@ -171,3 +171,11 @@ https://www.mozilla.org/MPL/2.0/ and in the `LICENSE` file of https://github.com
  ### GPL-3.0-or-later
  
  Applies to Concord itself and to the sing-tun-derived code. The text is in [LICENSE](LICENSE).
@@ -54,7 +54,7 @@ index 2d78416..6d725f4 100644
 +(`core-cn2`). That source retains mihomo's original attribution and license.
 +The Rust implementation remains covered by this repository's GPL license.
 diff --git a/crates/common/src/outbound.rs b/crates/common/src/outbound.rs
-index 6484a55..48cb87d 100644
+index 2ebaf5a..2bac4ba 100644
 --- a/crates/common/src/outbound.rs
 +++ b/crates/common/src/outbound.rs
 @@ -18,6 +18,9 @@ use crate::timing::{ConnStep, ConnTiming};
@@ -77,6 +77,16 @@ index 6484a55..48cb87d 100644
              OutboundKind::Direct => "Direct",
              OutboundKind::Reject => "Reject",
              OutboundKind::RejectDrop => "RejectDrop",
+@@ -108,6 +114,9 @@ impl OutboundKind {
+             | OutboundKind::ShadowsocksR
+             | OutboundKind::Snell
+             | OutboundKind::Socks5
++            | OutboundKind::UuSni
++            | OutboundKind::VkS6
++            | OutboundKind::QyProxy
+             | OutboundKind::GostRelay
+             | OutboundKind::Http
+             | OutboundKind::Vmess
 diff --git a/crates/config/src/proxy/custom.rs b/crates/config/src/proxy/custom.rs
 new file mode 100644
 index 0000000..9e0ed3b
@@ -117,7 +127,7 @@ index 0000000..9e0ed3b
 +    pub version: String,
 +}
 diff --git a/crates/config/src/proxy/mod.rs b/crates/config/src/proxy/mod.rs
-index 8d67719..9119599 100644
+index d0ee30a..0432282 100644
 --- a/crates/config/src/proxy/mod.rs
 +++ b/crates/config/src/proxy/mod.rs
 @@ -1,9 +1,11 @@
@@ -133,7 +143,7 @@ index 8d67719..9119599 100644
  pub use parse::{Capabilities, T0_PROXY_TYPES, T1_PROXY_TYPES, T2_PROXY_TYPES, parse_proxy};
  pub use types::*;
 diff --git a/crates/config/src/proxy/parse.rs b/crates/config/src/proxy/parse.rs
-index f44bef0..e2b1d7b 100644
+index e3f16a6..98e84b9 100644
 --- a/crates/config/src/proxy/parse.rs
 +++ b/crates/config/src/proxy/parse.rs
 @@ -1,3 +1,4 @@
@@ -151,7 +161,7 @@ index f44bef0..e2b1d7b 100644
      "wireguard",
      "masque",
      "openvpn",
-@@ -176,7 +180,15 @@ fn parse_typed(
+@@ -192,7 +196,15 @@ fn parse_typed(
      }
      let common = common_opts(f)?;
      let smux = smux_opts(f, caps)?;
@@ -167,7 +177,7 @@ index f44bef0..e2b1d7b 100644
          "direct" => ProxyKind::Direct(DirectOpts),
          "reject" => ProxyKind::Reject(RejectOpts),
          "dns" => ProxyKind::Dns(DnsOpts),
-@@ -188,7 +200,7 @@ fn parse_typed(
+@@ -204,7 +216,7 @@ fn parse_typed(
          "hysteria2" => ProxyKind::Hysteria2(Box::new(parse_hysteria2(f, caps)?)),
          "tuic" => ProxyKind::Tuic(Box::new(parse_tuic(f, caps)?)),
          "anytls" => ProxyKind::AnyTls(Box::new(parse_anytls(f, caps)?)),
@@ -176,7 +186,7 @@ index f44bef0..e2b1d7b 100644
          "gost-relay" => ProxyKind::GostRelay(Box::new(gost_relay_opts(f)?)),
          "http" => ProxyKind::Http(parse_http(f)?),
          "wireguard" => ProxyKind::WireGuard(Box::new(parse_wireguard(f)?)),
-@@ -444,21 +456,6 @@ fn parse_anytls(f: &mut Fields<'_>, caps: &Capabilities) -> R<AnyTlsOpts> {
+@@ -463,21 +475,6 @@ fn parse_anytls(f: &mut Fields<'_>, caps: &Capabilities) -> R<AnyTlsOpts> {
      })
  }
  
@@ -405,10 +415,10 @@ index 5e8fe79..63d0e2f 100644
              | ProxyKind::Reject(_)
              | ProxyKind::Dns(_)
 diff --git a/crates/config/src/share_link/decode.rs b/crates/config/src/share_link/decode.rs
-index 4c10f1e..218c46e 100644
+index d6a1ab8..821f9e9 100644
 --- a/crates/config/src/share_link/decode.rs
 +++ b/crates/config/src/share_link/decode.rs
-@@ -112,6 +112,7 @@ fn decode_line(
+@@ -111,6 +111,7 @@ fn decode_line(
      out: &mut Vec<Map>,
  ) {
      match scheme {
@@ -416,7 +426,7 @@ index 4c10f1e..218c46e 100644
          "hysteria" => decode_hysteria(scheme, line, names, out),
          "hysteria2" | "hy2" | "hysteria2+realm" | "hy2+realm" => {
              decode_hysteria2(scheme, line, names, out);
-@@ -309,6 +310,22 @@ fn decode_socks_http(
+@@ -308,6 +309,22 @@ fn decode_socks_http(
      if scheme == "https" {
          map.insert("tls".into(), Value::Bool(true));
      }
@@ -701,7 +711,7 @@ index 953f21a..cab4d92 100644
  chacha20 = { workspace = true }
  ml-kem = { workspace = true, optional = true }
 diff --git a/crates/proxy/src/build.rs b/crates/proxy/src/build.rs
-index 9d4b454..8ea068d 100644
+index deb53d0..bd64297 100644
 --- a/crates/proxy/src/build.rs
 +++ b/crates/proxy/src/build.rs
 @@ -23,6 +23,9 @@ pub fn build_outbound(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound
@@ -711,9 +721,25 @@ index 9d4b454..8ea068d 100644
 +        ProxyKind::UuSni(opts) => crate::custom::build_uusni(def, opts, ctx),
 +        ProxyKind::VkS6(opts) => crate::custom::build_vks6(def, opts, ctx),
 +        ProxyKind::QyProxy(opts) => crate::custom::build_qyproxy(def, opts, ctx),
-         ProxyKind::Direct(_) => Ok(Arc::new(Direct::new(
-             direct::info_of(def),
-             Some(Egress::new(&def.name, &def.common)),
+         ProxyKind::Direct(_) => {
+             let egress = Egress::new(&def.name, &def.common);
+             Ok(Arc::new(Direct::new(
+diff --git a/crates/proxy/src/capabilities.rs b/crates/proxy/src/capabilities.rs
+index e95bcb5..f86cb21 100644
+--- a/crates/proxy/src/capabilities.rs
++++ b/crates/proxy/src/capabilities.rs
+@@ -7,6 +7,11 @@ use crate::{BuildCtx, build_outbound};
+ fn minimal(kind: &str) -> Value {
+     let base = json!({"name": "n", "type": kind, "server": "127.0.0.1", "port": 1});
+     let extra = match kind {
++        "uusni" => json!({"obfs-key": 0, "sni-crypt": false}),
++        "vk-s6" => json!({"username": "u", "password": "p"}),
++        "qyproxy" => json!({
++            "username": "u", "password": "p", "sn": "s", "game-id": 1, "server-id": 2
++        }),
+         "rematch" => json!({"target-rematch-name": "next"}),
+         "ss" => json!({"cipher": "aes-128-gcm", "password": "p"}),
+         "vmess" => {
 diff --git a/crates/proxy/src/custom/cmcc.rs b/crates/proxy/src/custom/cmcc.rs
 new file mode 100644
 index 0000000..36630e4
@@ -803,10 +829,10 @@ index 0000000..36630e4
 +}
 diff --git a/crates/proxy/src/custom/download.rs b/crates/proxy/src/custom/download.rs
 new file mode 100644
-index 0000000..c8bb31d
+index 0000000..d1fb264
 --- /dev/null
 +++ b/crates/proxy/src/custom/download.rs
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,184 @@
 +use std::io;
 +use std::sync::Arc;
 +use std::time::Duration;
@@ -825,7 +851,7 @@ index 0000000..c8bb31d
 +
 +use super::{XorStream, fail};
 +use crate::ctx::{BuildCtx, BuildError};
-+use crate::node::{Egress, info_for};
++use crate::node::Egress;
 +
 +enum Protocol {
 +    Uu(UuSniOpts),
@@ -971,9 +997,10 @@ index 0000000..c8bb31d
 +    opts: &UuSniOpts,
 +    _ctx: &BuildCtx,
 +) -> Result<Arc<dyn Outbound>, BuildError> {
++    let egress = Egress::new(&def.name, &def.common);
 +    Ok(Arc::new(Download {
-+        info: info_for(def, OutboundKind::UuSni, &opts.server, opts.port, false),
-+        egress: Egress::new(&def.name, &def.common),
++        info: egress.info(OutboundKind::UuSni, &opts.server, opts.port, false),
++        egress,
 +        protocol: Protocol::Uu(opts.clone()),
 +    }))
 +}
@@ -983,9 +1010,10 @@ index 0000000..c8bb31d
 +    opts: &VkS6Opts,
 +    _ctx: &BuildCtx,
 +) -> Result<Arc<dyn Outbound>, BuildError> {
++    let egress = Egress::new(&def.name, &def.common);
 +    Ok(Arc::new(Download {
-+        info: info_for(def, OutboundKind::VkS6, &opts.server, opts.port, false),
-+        egress: Egress::new(&def.name, &def.common),
++        info: egress.info(OutboundKind::VkS6, &opts.server, opts.port, false),
++        egress,
 +        protocol: Protocol::Vk(opts.clone()),
 +    }))
 +}
@@ -1140,10 +1168,10 @@ index 0000000..74f1033
 +}
 diff --git a/crates/proxy/src/custom/qyproxy/mod.rs b/crates/proxy/src/custom/qyproxy/mod.rs
 new file mode 100644
-index 0000000..1217bde
+index 0000000..d2f6263
 --- /dev/null
 +++ b/crates/proxy/src/custom/qyproxy/mod.rs
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,402 @@
 +mod dns;
 +mod packet;
 +#[cfg(test)]
@@ -1161,7 +1189,7 @@ index 0000000..1217bde
 +use concord_common::sync::lock;
 +use concord_common::{
 +    Address, BoxStream, DialCx, DialEnv, Initiator, IpVersion, Outbound, OutboundInfo,
-+    OutboundKind, PacketSession, Tasks,
++    OutboundKind, PacketSession, Tasks, UdpIp,
 +};
 +use concord_config::proxy::{ProxyDef, QyProxyOpts};
 +use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1171,7 +1199,7 @@ index 0000000..1217bde
 +
 +use super::{XorStream, fail};
 +use crate::ctx::{BuildCtx, BuildError};
-+use crate::node::{Egress, info_for, resolve_server};
++use crate::node::{Egress, resolve_server};
 +
 +pub(super) struct Generation {
 +    peer: SocketAddr,
@@ -1510,11 +1538,11 @@ index 0000000..1217bde
 +        .map_err(|_| io::ErrorKind::TimedOut)?
 +    }
 +
-+    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<IpAddr>> {
++    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<UdpIp>> {
 +        Some(
 +            tokio::time::timeout(Duration::from_secs(12), async {
 +                let g = self.generation(cx).await?;
-+                self.resolve(cx, &g, host).await
++                self.resolve(cx, &g, host).await.map(Into::into)
 +            })
 +            .await
 +            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
@@ -1533,10 +1561,11 @@ index 0000000..1217bde
 +    opts: &QyProxyOpts,
 +    ctx: &BuildCtx,
 +) -> Result<Arc<dyn Outbound>, BuildError> {
++    let egress = Egress::new(&def.name, &def.common);
 +    Ok(Arc::new(QyProxy {
-+        info: info_for(def, OutboundKind::QyProxy, &opts.server, opts.port, true),
++        info: egress.info(OutboundKind::QyProxy, &opts.server, opts.port, true),
 +        opts: Arc::new(opts.clone()),
-+        egress: Egress::new(&def.name, &def.common),
++        egress,
 +        shared: Arc::new(Shared {
 +            state: Mutex::new(State::default()),
 +            changed: Notify::new(),
@@ -3009,11 +3038,11 @@ index 0000000..fdcb12e
 +    }
 +}
 diff --git a/crates/proxy/src/lib.rs b/crates/proxy/src/lib.rs
-index 8275991..ee06e25 100644
+index b1d9ce9..b83ee08 100644
 --- a/crates/proxy/src/lib.rs
 +++ b/crates/proxy/src/lib.rs
-@@ -6,6 +6,7 @@ mod build;
- pub mod builtin;
+@@ -7,6 +7,7 @@ pub mod builtin;
+ #[cfg(test)]
  mod capabilities;
  mod ctx;
 +mod custom;
@@ -3021,7 +3050,7 @@ index 8275991..ee06e25 100644
  mod direct;
  mod dns;
 diff --git a/crates/proxy/src/socks5.rs b/crates/proxy/src/socks5.rs
-index 6cec134..3d4443a 100644
+index 53d2276..bd7223c 100644
 --- a/crates/proxy/src/socks5.rs
 +++ b/crates/proxy/src/socks5.rs
 @@ -88,9 +88,37 @@ struct Socks5 {
@@ -3134,7 +3163,7 @@ index 6cec134..3d4443a 100644
          Some(write_udp_header(dst, head))
      }
  }
-@@ -222,6 +270,7 @@ pub(crate) fn build(
+@@ -229,6 +277,7 @@ pub(crate) fn build(
          ),
          link,
          auth,
@@ -3142,7 +3171,7 @@ index 6cec134..3d4443a 100644
      }))
  }
  
-@@ -429,16 +478,19 @@ mod tests {
+@@ -667,16 +716,19 @@ mod tests {
              Address::new("example.com", 80),
          ] {
              let mut whole = PacketBuf::from_slice(b"payload");
@@ -3165,7 +3194,7 @@ index 6cec134..3d4443a 100644
          let mut pkt = PacketBuf::with_headroom(codec.headroom());
          pkt.extend_from_slice(b"data");
          codec
-@@ -457,7 +509,7 @@ mod tests {
+@@ -695,7 +747,7 @@ mod tests {
  
      #[test]
      fn the_largest_datagram_to_a_255_byte_domain_keeps_its_payload() {
@@ -3175,10 +3204,10 @@ index 6cec134..3d4443a 100644
          let payload: Vec<u8> = (0..65_507u32).map(|i| i.to_le_bytes()[0]).collect();
          let mut pkt = PacketBuf::take();
 diff --git a/docs/compatibility.md b/docs/compatibility.md
-index f641736..5ec8d88 100644
+index ca92760..2469aa8 100644
 --- a/docs/compatibility.md
 +++ b/docs/compatibility.md
-@@ -674,3 +674,13 @@ On non-musl targets, `--features jemalloc` is a no-op and does not change the al
+@@ -745,3 +745,13 @@ On non-musl targets, `--features jemalloc` is a no-op and does not change the al
    `LG_PAGE=12` because allocator initialization fails and the first allocation aborts if the runtime kernel page size
    exceeds the compiled page size. When building exclusively for 4 KiB-page ARM64 Linux or OpenWrt routers, set
    `JEMALLOC_SYS_WITH_LG_PAGE=12` at build time to avoid 64 KiB extent rounding overhead.
@@ -3193,10 +3222,10 @@ index f641736..5ec8d88 100644
 +variants are refused rather than treated as standard SOCKS5 or routed direct.
 +Credentials, node discovery and account renewal are not supplied by the core.
 diff --git a/fuzz/Cargo.lock b/fuzz/Cargo.lock
-index 6a44077..35c1864 100644
+index 4175a8a..97c0728 100644
 --- a/fuzz/Cargo.lock
 +++ b/fuzz/Cargo.lock
-@@ -900,6 +900,7 @@ name = "concord-proxy"
+@@ -918,6 +918,7 @@ name = "concord-proxy"
  version = "0.1.0"
  dependencies = [
   "aes",

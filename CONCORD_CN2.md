@@ -1,6 +1,6 @@
 # FlClash 特供版：Concord 定制协议
 
-客户端基于 FlClash v0.9.6-pre.2，保留 Android 包名 `com.follow.clash.dev`
+客户端基于 FlClash v0.9.6 正式版，保留 Android 包名 `com.follow.clash.dev`
 及固定签名配置，构建 Android arm64 APK 和 Windows x64 安装版 EXE。
 
 | 协议 | YAML 入口 | 范围 |
@@ -24,15 +24,18 @@ Concord 固定到 `patches/concord-cn2.json` 中的上游提交，定制部分�
 git submodule update --init --recursive
 python3 tool/apply_concord_cn2.py
 flutter pub get
-dart tool/package.dart android --env stable --arch arm64
+dart tool/package.dart android --env stable --tag v0.9.6 --arch arm64
 # Windows 主机：
-dart tool/package.dart windows --env stable --arch amd64 --targets exe
+dart tool/package.dart windows --env stable --tag v0.9.6 --arch amd64 --targets exe
 ```
 
 使用上游要求的 Flutter、Rust、Go 和平台编译工具链。Android 特供版通过
 `FLCLASH_SPECIAL_EDITION=true` 启用固定签名，配置见 [SIGNING.md](SIGNING.md)。
 构建流水线验证 APK 包名、唯一 ABI、原生 Concord 库和固定签名证书；Windows
 流水线验证客户端、Concord、Helper 和安装器产物。
+
+推送分支时，若同一提交带有轻量标签 `special-<版本>-<构建号>-<提交前八位>`，
+两端构建和校验通过后，工作流发布正式版并设为 Latest。无此标签时仍发布预览版。
 
 协议行为参考同一仓库的 `core-cn2` 分支，原始协议适配以 GPL-3.0 发布。
 Concord 的原有许可证和第三方声明保留在子模块内。
