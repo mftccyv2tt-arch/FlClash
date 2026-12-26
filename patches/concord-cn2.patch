@@ -1,8 +1,8 @@
 diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
-index b13311f..738b5db 100644
+index b13311f..7ad710b 100644
 --- a/.agents/reference-choices.md
 +++ b/.agents/reference-choices.md
-@@ -188,3 +188,22 @@ for its area or, for a tunable, for its crate; a new file is linked here, which
+@@ -188,3 +188,29 @@ for its area or, for a tunable, for its crate; a new file is linked here, which
    [tls](reference-choices/tunables/tls.md), [transport](reference-choices/tunables/transport.md),
    [tsnet](reference-choices/tunables/tsnet.md), [tun](reference-choices/tunables/tun.md),
    [tunnel](reference-choices/tunables/tunnel.md)
@@ -14,14 +14,21 @@ index b13311f..738b5db 100644
 +
 +- UU SNI: `transport/uusni/wire.go::Header` and `client.go::DialContext` fix the
 +  16-byte nonce, address-key derivation, XOR and 10 s handshake bound.
-+- VK S6: `transport/vks6/wire.go::Header` and `client.go::DialContext` fix the
-+  request/ACK, credential mask, stream XOR, port selection and 10 s bound.
++- VK S6 follows `transport/vks6/wire.go::Header` and `transport/vks6/client.go:45-73`
++  for the request/ACK, credential mask, stream XOR, random port and 10 s bound.
++  A range permits one alternate on TCP refusal or timeout before the request.
++  The first dial gets half the remaining time so the alternate has an equal
++  chance within the same deadline. A single port keeps the full budget.
 +- CMCC: `transport/socks5/cmcc.go::ClientHandshakeCMCC` fixes private authentication
 +  and asymmetric stream/datagram XOR. Ordinary SOCKS5 keeps its own path.
 +- QyProxy: `transport/qyproxy/protocol.go` fixes framing, option lengths, CHAP,
-+  tokens, MTUs of 1400/1200 bytes and negotiated heartbeat defaults. `client.go`
-+  supplies the 12 s login bound, 4 s per data-port attempt and 2/5/10 s retries;
-+  `dns.go` and `conn.go` supply DNS TTL, cache, pending-query bounds and expiry.
++  tokens, MTUs of 1400/1200 bytes and negotiated heartbeat defaults.
++  `transport/qyproxy/client.go:62,108-117` supplies the 12 s login bound and
++  2/5/10 s retries. Exhausted network retries leave the worker idle until
++  demand returns. Only a server rejection stops login until reload.
++  Data ports retain the 4 s bound. Matching names share a lookup within one
++  control session. At the 256-entry limit in `transport/qyproxy/dns.go:117-121`,
++  expired answers go first, then the one expiring soonest.
 +  Control and data cancellation use Tokio cancellation tokens and tracked tasks.
 +
 +Fixtures preserve the independently checked synthetic wire vectors of that commit.
@@ -416,7 +423,7 @@ index ba02e1f..e512b7c 100644
              | ProxyKind::Reject(_)
              | ProxyKind::Dns(_)
 diff --git a/crates/config/src/share_link/decode.rs b/crates/config/src/share_link/decode.rs
-index d6a1ab8..821f9e9 100644
+index d6a1ab8..408a7af 100644
 --- a/crates/config/src/share_link/decode.rs
 +++ b/crates/config/src/share_link/decode.rs
 @@ -111,6 +111,7 @@ fn decode_line(
@@ -427,19 +434,70 @@ index d6a1ab8..821f9e9 100644
          "hysteria" => decode_hysteria(scheme, line, names, out),
          "hysteria2" | "hy2" | "hysteria2+realm" | "hy2+realm" => {
              decode_hysteria2(scheme, line, names, out);
-@@ -308,6 +309,22 @@ fn decode_socks_http(
+@@ -276,8 +277,29 @@ fn decode_socks_http(
+     } else {
+         link.fragment.clone()
+     };
++    let methods = link.all("cmcc-auth-method");
++    let query = line
++        .split('#')
++        .next()
++        .and_then(|s| s.split_once('?'))
++        .map_or("", |(_, q)| q);
++    if (!methods.is_empty() || query.contains("cmcc-auth-method"))
++        && super::urlx::query_pairs(query).any(|pair| pair.is_none())
++    {
++        return;
++    }
++    let cmcc = match methods.as_slice() {
++        [] => None,
++        [method] if !method.is_empty() && !matches!(scheme, "http" | "https") => Some(*method),
++        _ => return,
++    };
+     let (mut username, mut password) = (String::new(), String::new());
+-    if let Some(user) = &link.user {
++    if cmcc.is_some()
++        && let Some(pass) = &link.password
++    {
++        username = link.username().to_string();
++        password.clone_from(pass);
++    } else if let Some(user) = &link.user {
+         let encoded = match &link.password {
+             Some(pass) => format!("{user}:{pass}"),
+             None => user.clone(),
+@@ -285,10 +307,13 @@ fn decode_socks_http(
+         let decoded = decode_base64_std(&encoded)
+             .and_then(|b| String::from_utf8(b).ok())
+             .unwrap_or(encoded);
+-        let parts: Vec<&str> = decoded.split(':').collect();
+-        username = parts.first().copied().unwrap_or_default().to_string();
+-        if parts.len() == 2 {
+-            password = parts.get(1).copied().unwrap_or_default().to_string();
++        if let Some((u, pass)) = decoded.split_once(':') {
++            username = u.to_string();
++            if cmcc.is_some() || !pass.contains(':') {
++                password = pass.to_string();
++            }
++        } else {
++            username = decoded;
+         }
+     }
+     let kind = if matches!(scheme, "http" | "https") {
+@@ -308,6 +333,24 @@ fn decode_socks_http(
      if scheme == "https" {
          map.insert("tls".into(), Value::Bool(true));
      }
-+    if !link.get("cmcc-auth-method").is_empty() {
-+        if kind != "socks5" || link.all("cmcc-auth-method").len() != 1 {
-+            return;
-+        }
-+        map.insert(
-+            "cmcc-auth-method".into(),
-+            text(link.get("cmcc-auth-method")),
-+        );
-+        map.insert("udp".into(), Value::Bool(truthy(link.get("udp"))));
++    if let Some(method) = cmcc {
++        let udp = match link.all("udp").as_slice() {
++            [] => false,
++            [value] => match parse_go_bool(value) {
++                Some(flag) => flag,
++                None => return,
++            },
++            _ => return,
++        };
++        map.insert("cmcc-auth-method".into(), text(method));
++        map.insert("udp".into(), Value::Bool(udp));
 +        if !matches!(
 +            crate::proxy::parse_proxy(&map, &crate::proxy::Capabilities::full()),
 +            Ok(crate::proxy::ProxyParse::Ok(_))
@@ -585,10 +643,10 @@ index 0000000..72e7c61
 +}
 diff --git a/crates/config/tests/custom_protocols.rs b/crates/config/tests/custom_protocols.rs
 new file mode 100644
-index 0000000..4c02cc2
+index 0000000..f43b9bb
 --- /dev/null
 +++ b/crates/config/tests/custom_protocols.rs
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,147 @@
 +use concord_config::proxy::{Capabilities, ProxyKind, ProxyParse, parse_proxy};
 +use serde_json::{Value, json};
 +
@@ -698,6 +756,43 @@ index 0000000..4c02cc2
 +            .is_empty()
 +        );
 +    }
++}
++
++#[test]
++fn cmcc_links_preserve_credentials_and_reject_ambiguous_options() {
++    use concord_config::share_link::{decode_link, encode_link};
++    for method in [json!("0x82"), json!(128)] {
++        let node = json!({"name":"cm","type":"socks5","server":"127.0.0.1","port":1080,
++            "username":"u:name","password":"p:a%ss:@/#","cmcc-auth-method":method,"udp":true});
++        let link = encode_link(node.as_object().unwrap());
++        let decoded = decode_link(&link);
++        assert_eq!(decoded.len(), 1);
++        for field in ["username", "password", "udp"] {
++            assert_eq!(decoded[0][field], node[field]);
++        }
++        assert_eq!(encode_link(&decoded[0]), link);
++    }
++    let legacy = decode_link("socks5://dTpwOmE=@127.0.0.1:1080?cmcc-auth-method=130#cm");
++    assert_eq!(legacy[0]["password"], "p:a");
++    for args in [
++        "",
++        "0x81",
++        "&cmcc-auth-method=0x82",
++        "0x80&cmcc-auth-method=",
++        "0x82&udp=1&udp=0",
++        "0x82&udp=invalid",
++        "%XY",
++    ] {
++        assert!(
++            decode_link(&format!(
++                "socks5://u:p@127.0.0.1:1080?cmcc-auth-method={args}#cm"
++            ))
++            .is_empty()
++        );
++    }
++    let plain = decode_link("socks5://u:p@127.0.0.1:1080#socks");
++    assert_eq!(plain.len(), 1);
++    assert!(!plain[0].contains_key("cmcc-auth-method"));
 +}
 diff --git a/crates/proxy/Cargo.toml b/crates/proxy/Cargo.toml
 index 0a2faf7..ea91d3f 100644
@@ -830,10 +925,10 @@ index 0000000..36630e4
 +}
 diff --git a/crates/proxy/src/custom/download.rs b/crates/proxy/src/custom/download.rs
 new file mode 100644
-index 0000000..f49750e
+index 0000000..62d7408
 --- /dev/null
 +++ b/crates/proxy/src/custom/download.rs
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,216 @@
 +use std::io;
 +use std::sync::Arc;
 +use std::time::Duration;
@@ -849,6 +944,7 @@ index 0000000..f49750e
 +};
 +use concord_config::proxy::{ProxyDef, UuSniOpts, VkS6Opts};
 +use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::time::{Instant, timeout, timeout_at};
 +
 +use super::{XorStream, fail};
 +use crate::ctx::{BuildCtx, BuildError};
@@ -942,6 +1038,33 @@ index 0000000..f49750e
 +    Ok(header)
 +}
 +
++pub(super) async fn dial_vk(
++    egress: &Egress,
++    cx: &DialCx<'_>,
++    opts: &VkS6Opts,
++    first: u16,
++    deadline: Instant,
++) -> io::Result<BoxStream> {
++    let address = Address::new(&opts.server, first);
++    let dial = egress.dial(cx, &address);
++    if opts.port == opts.port_end {
++        return dial.await;
++    }
++    let budget = deadline.saturating_duration_since(Instant::now()) / 2;
++    match timeout(budget, dial).await {
++        Ok(Ok(stream)) => return Ok(stream),
++        Ok(Err(err))
++            if !concord_common::is_refused(&err) && err.kind() != io::ErrorKind::TimedOut =>
++        {
++            return Err(err);
++        }
++        _ => {}
++    }
++    let other = rand::random_range(opts.port..opts.port_end);
++    let port = if other >= first { other + 1 } else { other };
++    egress.dial(cx, &Address::new(&opts.server, port)).await
++}
++
 +#[async_trait]
 +impl Outbound for Download {
 +    fn info(&self) -> &OutboundInfo {
@@ -953,26 +1076,26 @@ index 0000000..f49750e
 +    }
 +
 +    async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-+        let deadline = cx
-+            .deadline
-+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(10))
-+            .min(tokio::time::Instant::now() + Duration::from_secs(10));
-+        tokio::time::timeout_at(deadline, async {
-+            let (server, port, header, key, ack) = match &self.protocol {
-+                Protocol::Uu(o) => (&o.server, o.port, uu_header(o, dst)?, o.obfs_key, false),
++        let limit = Instant::now() + Duration::from_secs(10);
++        let deadline = cx.deadline.unwrap_or(limit).min(limit);
++        timeout_at(deadline, async {
++            let (mut stream, header, key, ack) = match &self.protocol {
++                Protocol::Uu(o) => {
++                    let header = uu_header(o, dst)?;
++                    let stream = self
++                        .egress
++                        .dial(cx, &Address::new(&o.server, o.port))
++                        .await?;
++                    (stream, header, o.obfs_key, false)
++                }
 +                Protocol::Vk(o) => {
 +                    let ip = candidates(cx, dst, IpVersion::Ipv4).await?.first();
 +                    let header = vk_header(o, std::net::SocketAddr::new(ip, dst.port()))?;
-+                    (
-+                        &o.server,
-+                        rand::random_range(o.port..=o.port_end),
-+                        header,
-+                        0x5a,
-+                        true,
-+                    )
++                    let first = rand::random_range(o.port..=o.port_end);
++                    let stream = dial_vk(&self.egress, cx, o, first, deadline).await?;
++                    (stream, header, 0x5a, true)
 +                }
 +            };
-+            let mut stream = self.egress.dial(cx, &Address::new(server, port)).await?;
 +            stream.write_all(&header).await?;
 +            stream.flush().await?;
 +            if ack {
@@ -1045,15 +1168,15 @@ index 0000000..0dff7df
 +}
 diff --git a/crates/proxy/src/custom/qyproxy/dns.rs b/crates/proxy/src/custom/qyproxy/dns.rs
 new file mode 100644
-index 0000000..e7ac465
+index 0000000..f1a89fb
 --- /dev/null
 +++ b/crates/proxy/src/custom/qyproxy/dns.rs
-@@ -0,0 +1,123 @@
-+use std::collections::HashSet;
+@@ -0,0 +1,209 @@
++use std::collections::{HashMap, HashSet};
 +use std::future::poll_fn;
 +use std::io;
 +use std::net::{IpAddr, SocketAddr};
-+use std::sync::Arc;
++use std::sync::{Arc, Mutex};
 +use std::time::Duration;
 +
 +use concord_common::PacketSessionExt as _;
@@ -1061,10 +1184,56 @@ index 0000000..e7ac465
 +use concord_common::{Address, DialCx, PacketBuf, PacketSession};
 +use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 +use hickory_proto::rr::{Name, RData, RecordType};
++use tokio::sync::watch;
 +use tokio::time::Instant;
 +
 +use super::super::fail;
 +use super::{Generation, QyProxy, packet::same_questions};
++
++type Answer = Result<IpAddr, io::ErrorKind>;
++
++#[derive(Default)]
++pub(super) struct Cache {
++    entries: HashMap<String, (IpAddr, Instant)>,
++    queries: HashMap<String, watch::Receiver<Option<Answer>>>,
++}
++
++impl Cache {
++    fn insert(&mut self, key: &str, ip: IpAddr, ttl: u32) {
++        if ttl == 0 {
++            return;
++        }
++        let now = Instant::now();
++        if self.entries.len() >= 256 {
++            self.entries.retain(|_, (_, expires)| *expires > now);
++            if self.entries.len() >= 256
++                && let Some(oldest) = self
++                    .entries
++                    .iter()
++                    .min_by_key(|(_, (_, expires))| *expires)
++                    .map(|(name, _)| name.clone())
++            {
++                self.entries.remove(&oldest);
++            }
++        }
++        self.entries.insert(
++            key.to_owned(),
++            (ip, now + Duration::from_secs(u64::from(ttl))),
++        );
++    }
++}
++
++struct Pending<'a> {
++    sender: watch::Sender<Option<Answer>>,
++    cache: &'a Mutex<Cache>,
++    key: &'a str,
++}
++
++impl Drop for Pending<'_> {
++    fn drop(&mut self) {
++        lock(self.cache).queries.remove(self.key);
++    }
++}
 +
 +impl QyProxy {
 +    pub(super) async fn target(
@@ -1104,11 +1273,49 @@ index 0000000..e7ac465
 +        let mut name = Name::from_ascii(host).map_err(|_| fail("QyProxy invalid DNS name"))?;
 +        name.set_fqdn(true);
 +        let key = name.to_ascii().to_ascii_lowercase();
-+        if let Some(&(ip, expires)) = lock(&g.cache).get(&key)
-+            && Instant::now() < expires
-+        {
-+            return Ok(ip);
-+        }
++        let pending = loop {
++            if g.closed.is_cancelled() {
++                return Err(io::ErrorKind::ConnectionAborted.into());
++            }
++            let mut wait = {
++                let mut cache = lock(&g.cache);
++                if let Some(&(ip, expires)) = cache.entries.get(&key)
++                    && Instant::now() < expires
++                {
++                    return Ok(ip);
++                }
++                if let Some(rx) = cache.queries.get(&key) {
++                    rx.clone()
++                } else {
++                    let (sender, rx) = watch::channel(None);
++                    cache.queries.insert(key.clone(), rx);
++                    break Pending {
++                        sender,
++                        cache: &g.cache,
++                        key: &key,
++                    };
++                }
++            };
++            if wait.changed().await.is_ok()
++                && let Some(answer) = *wait.borrow()
++            {
++                return answer.map_err(Into::into);
++            }
++        };
++        let result = self.query(cx, g, name, &key).await;
++        pending
++            .sender
++            .send_replace(Some(result.as_ref().copied().map_err(io::Error::kind)));
++        result
++    }
++
++    async fn query(
++        &self,
++        cx: &DialCx<'_>,
++        g: &Arc<Generation>,
++        name: Name,
++        key: &str,
++    ) -> io::Result<IpAddr> {
 +        let mut query = Message::query();
 +        query.metadata.id = rand::random();
 +        query.metadata.recursion_desired = true;
@@ -1135,17 +1342,28 @@ index 0000000..e7ac465
 +        {
 +            return Err(fail("QyProxy DNS query failed"));
 +        }
-+        let mut names = HashSet::from([key.clone()]);
++        let mut names = HashSet::from([key.to_owned()]);
 +        let mut ttl = 30;
-+        for _ in &reply.answers {
-+            for answer in &reply.answers {
-+                if let RData::CNAME(cname) = &answer.data
-+                    && names.contains(&answer.name.to_ascii().to_ascii_lowercase())
-+                {
-+                    names.insert(cname.0.to_ascii().to_ascii_lowercase());
-+                    ttl = ttl.min(answer.ttl);
-+                }
++        let aliases: HashMap<_, _> = reply
++            .answers
++            .iter()
++            .filter_map(|answer| {
++                let RData::CNAME(alias) = &answer.data else {
++                    return None;
++                };
++                Some((
++                    answer.name.to_ascii().to_ascii_lowercase(),
++                    (alias, answer.ttl),
++                ))
++            })
++            .collect();
++        let mut current = key.to_owned();
++        while let Some((alias, expires)) = aliases.get(&current) {
++            current = alias.0.to_ascii().to_ascii_lowercase();
++            if !names.insert(current.clone()) {
++                return Err(fail("QyProxy DNS alias loop"));
 +            }
++            ttl = ttl.min(*expires);
 +        }
 +        for answer in &reply.answers {
 +            if let RData::A(ip) = &answer.data
@@ -1156,16 +1374,7 @@ index 0000000..e7ac465
 +                if g.closed.is_cancelled() {
 +                    return Err(io::ErrorKind::ConnectionAborted.into());
 +                }
-+                let mut cache = lock(&g.cache);
-+                if cache.len() >= 256 {
-+                    cache.clear();
-+                }
-+                if ttl > 0 {
-+                    cache.insert(
-+                        key,
-+                        (ip, Instant::now() + Duration::from_secs(u64::from(ttl))),
-+                    );
-+                }
++                lock(&g.cache).insert(key, ip, ttl);
 +                return Ok(ip);
 +            }
 +        }
@@ -1174,19 +1383,18 @@ index 0000000..e7ac465
 +}
 diff --git a/crates/proxy/src/custom/qyproxy/mod.rs b/crates/proxy/src/custom/qyproxy/mod.rs
 new file mode 100644
-index 0000000..004793d
+index 0000000..12086cb
 --- /dev/null
 +++ b/crates/proxy/src/custom/qyproxy/mod.rs
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,411 @@
 +mod dns;
 +mod packet;
 +#[cfg(test)]
 +mod tests;
 +mod wire;
 +
-+use std::collections::HashMap;
 +use std::io;
-+use std::net::{IpAddr, SocketAddr};
++use std::net::SocketAddr;
 +use std::sync::atomic::{AtomicUsize, Ordering};
 +use std::sync::{Arc, Mutex};
 +use std::time::Duration;
@@ -1214,14 +1422,14 @@ index 0000000..004793d
 +    closed: CancellationToken,
 +    tcp_next: AtomicUsize,
 +    udp_next: AtomicUsize,
-+    cache: Mutex<HashMap<String, (IpAddr, Instant)>>,
++    cache: Mutex<dns::Cache>,
 +}
 +
 +#[derive(Default)]
 +struct State {
-+    started: bool,
++    worker: Option<CancellationToken>,
 +    generation: Option<Arc<Generation>>,
-+    terminal: Option<io::ErrorKind>,
++    rejected: bool,
 +}
 +
 +struct Shared {
@@ -1237,9 +1445,7 @@ index 0000000..004793d
 +        if let Some(g) = state.generation.take() {
 +            g.closed.cancel();
 +        }
-+        state
-+            .terminal
-+            .get_or_insert(io::ErrorKind::ConnectionAborted);
++        state.worker = None;
 +        self.0.changed.notify_waiters();
 +    }
 +}
@@ -1267,10 +1473,10 @@ index 0000000..004793d
 +            notified.as_mut().enable();
 +            {
 +                let mut state = lock(&self.shared.state);
-+                if let Some(kind) = state.terminal {
++                if state.rejected {
 +                    return Err(io::Error::new(
-+                        kind,
-+                        "QyProxy authentication stopped; reload required",
++                        io::ErrorKind::PermissionDenied,
++                        "QyProxy authentication rejected; reload required",
 +                    ));
 +                }
 +                if let Some(g) = state
@@ -1280,25 +1486,30 @@ index 0000000..004793d
 +                {
 +                    return Ok(g.clone());
 +                }
-+                if !state.started {
-+                    state.started = true;
-+                    let (opts, egress, shared, stop, env) = (
++                if state.worker.is_none() {
++                    let stop = self.closed.child_token();
++                    state.worker = Some(stop.clone());
++                    drop(state);
++                    let (opts, egress, shared, env) = (
 +                        self.opts.clone(),
 +                        self.egress.clone(),
 +                        self.shared.clone(),
-+                        self.closed.clone(),
 +                        cx.env.clone(),
 +                    );
++                    let owner = Owner(shared.clone());
 +                    self.tasks.spawn_detached(async move {
-+                        let _owner = Owner(shared.clone());
++                        let _owner = owner;
 +                        tokio::select! {
++                            biased;
 +                            _ = stop.cancelled() => {},
-+                            _ = run(opts,egress,shared,env) => {},
++                            _ = run(opts, egress, shared, env, &stop) => {},
 +                        }
 +                    });
 +                }
 +            }
 +            tokio::select! {
++                biased;
++                _ = self.tasks.stopped() => return Err(io::ErrorKind::ConnectionAborted.into()),
 +                _ = self.closed.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
 +                _ = notified => {},
 +            }
@@ -1388,11 +1599,17 @@ index 0000000..004793d
 +    }
 +}
 +
++enum Login {
++    Ready(Arc<Generation>, BoxStream),
++    Rejected,
++}
++
 +async fn login(
 +    opts: &QyProxyOpts,
 +    egress: &Egress,
 +    env: &DialEnv,
-+) -> io::Result<(Arc<Generation>, BoxStream)> {
++    stop: &CancellationToken,
++) -> io::Result<Login> {
 +    let cx = DialCx::new(env, Initiator::Proxy, None);
 +    let peer = resolve_server(&cx, &Address::new(&opts.server, opts.port), IpVersion::Ipv4).await?;
 +    if !peer.is_ipv4() {
@@ -1420,19 +1637,14 @@ index 0000000..004793d
 +                    peer,
 +                    config,
 +                    token: wire::success(&m)?,
-+                    closed: CancellationToken::new(),
++                    closed: stop.child_token(),
 +                    tcp_next: AtomicUsize::new(0),
 +                    udp_next: AtomicUsize::new(0),
-+                    cache: Mutex::new(HashMap::new()),
++                    cache: Mutex::default(),
 +                };
-+                return Ok((Arc::new(generation), control));
++                return Ok(Login::Ready(Arc::new(generation), control));
 +            }
-+            (4, 4 | 6) => {
-+                return Err(io::Error::new(
-+                    io::ErrorKind::PermissionDenied,
-+                    "QyProxy authentication rejected",
-+                ));
-+            }
++            (4, 4 | 6) => return Ok(Login::Rejected),
 +            _ => return Err(fail("QyProxy unexpected control message")),
 +        }
 +    }
@@ -1469,15 +1681,22 @@ index 0000000..004793d
 +    }
 +}
 +
-+async fn run(opts: Arc<QyProxyOpts>, egress: Egress, shared: Arc<Shared>, env: DialEnv) {
++async fn run(
++    opts: Arc<QyProxyOpts>,
++    egress: Egress,
++    shared: Arc<Shared>,
++    env: DialEnv,
++    stop: &CancellationToken,
++) {
 +    let delays = [2, 5, 10];
 +    let mut attempt = 0;
 +    loop {
-+        let result = tokio::time::timeout(Duration::from_secs(12), login(&opts, &egress, &env))
-+            .await
-+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
++        let result =
++            tokio::time::timeout(Duration::from_secs(12), login(&opts, &egress, &env, stop))
++                .await
++                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
 +        match result {
-+            Ok((g, control)) => {
++            Ok(Login::Ready(g, control)) => {
 +                let _cancel = g.closed.clone().drop_guard();
 +                lock(&shared.state).generation = Some(g.clone());
 +                shared.changed.notify_waiters();
@@ -1487,18 +1706,23 @@ index 0000000..004793d
 +                shared.changed.notify_waiters();
 +                attempt = 0;
 +            }
-+            Err(err) => {
-+                if err.kind() == io::ErrorKind::PermissionDenied || attempt >= delays.len() {
-+                    lock(&shared.state).terminal = Some(err.kind());
-+                    shared.changed.notify_waiters();
-+                    return;
-+                }
++            Ok(Login::Rejected) => {
++                lock(&shared.state).rejected = true;
++                return;
 +            }
++            Err(_) => {}
 +        }
-+        let seconds = delays.get(attempt).copied().unwrap_or(10);
++        let Some(&seconds) = delays.get(attempt) else {
++            return;
++        };
 +        tokio::time::sleep(Duration::from_secs(seconds)).await;
 +        attempt += 1;
 +    }
++}
++
++fn dial_timeout(cx: &DialCx<'_>) -> Duration {
++    let limit = Duration::from_secs(12);
++    cx.remaining().unwrap_or(limit).min(limit)
 +}
 +
 +#[async_trait]
@@ -1517,14 +1741,9 @@ index 0000000..004793d
 +            let target = self.target(cx, &g, dst).await?;
 +            self.open_tcp(cx, &g, target).await
 +        };
-+        tokio::time::timeout(
-+            cx.remaining()
-+                .unwrap_or(Duration::from_secs(12))
-+                .min(Duration::from_secs(12)),
-+            open,
-+        )
-+        .await
-+        .map_err(|_| io::ErrorKind::TimedOut)?
++        tokio::time::timeout(dial_timeout(cx), open)
++            .await
++            .map_err(|_| io::ErrorKind::TimedOut)?
 +    }
 +
 +    async fn associate(
@@ -1538,19 +1757,14 @@ index 0000000..004793d
 +                .await
 +                .map(|p| p as Arc<dyn PacketSession>)
 +        };
-+        tokio::time::timeout(
-+            cx.remaining()
-+                .unwrap_or(Duration::from_secs(12))
-+                .min(Duration::from_secs(12)),
-+            open,
-+        )
-+        .await
-+        .map_err(|_| io::ErrorKind::TimedOut)?
++        tokio::time::timeout(dial_timeout(cx), open)
++            .await
++            .map_err(|_| io::ErrorKind::TimedOut)?
 +    }
 +
 +    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<UdpIp>> {
 +        Some(
-+            tokio::time::timeout(Duration::from_secs(12), async {
++            tokio::time::timeout(dial_timeout(cx), async {
 +                let g = self.generation(cx).await?;
 +                self.resolve(cx, &g, host).await.map(Into::into)
 +            })
@@ -1560,8 +1774,8 @@ index 0000000..004793d
 +    }
 +
 +    fn reset_sessions(&self) {
-+        if let Some(g) = &lock(&self.shared.state).generation {
-+            g.closed.cancel();
++        if let Some(worker) = &lock(&self.shared.state).worker {
++            worker.cancel();
 +        }
 +    }
 +}
@@ -1925,10 +2139,10 @@ index 0000000..f2b7c75
 +}
 diff --git a/crates/proxy/src/custom/qyproxy/tests.rs b/crates/proxy/src/custom/qyproxy/tests.rs
 new file mode 100644
-index 0000000..e583c6e
+index 0000000..0197a64
 --- /dev/null
 +++ b/crates/proxy/src/custom/qyproxy/tests.rs
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,460 @@
 +#![allow(
 +    clippy::unwrap_used,
 +    clippy::expect_used,
@@ -2090,13 +2304,14 @@ index 0000000..e583c6e
 +    }
 +}
 +
-+async fn data_udp(socket: UdpSocket, role: String) {
++async fn data_udp(socket: UdpSocket, role: String, opened: Arc<AtomicUsize>) {
 +    let mut sessions: HashMap<std::net::SocketAddr, [u8; 8]> = HashMap::new();
 +    loop {
 +        let mut bytes = [0; 2048];
 +        let (len, peer) = socket.recv_from(&mut bytes).await.unwrap();
 +        let bytes = &bytes[..len];
 +        if bytes.starts_with(&[0xae, 0xdb, 0xcb, 0xec]) {
++            opened.fetch_add(1, Ordering::SeqCst);
 +            let options = data_options(&bytes[6..]);
 +            assert_eq!(options[&1], (0..16).collect::<Vec<_>>());
 +            sessions.insert(peer, options[&17].as_slice().try_into().unwrap());
@@ -2195,7 +2410,7 @@ index 0000000..e583c6e
 +                tokio::spawn(data_tcp(stream));
 +            }
 +        });
-+        let udp_task = tokio::spawn(data_udp(udp_socket, role.to_string()));
++        let udp_task = tokio::spawn(data_udp(udp_socket, role.to_string(), Arc::default()));
 +        let proxy = outbound(&node(port, role));
 +        let env = test_env();
 +        let cx = DialCx::new(&env, Initiator::Proxy, None);
@@ -2249,6 +2464,144 @@ index 0000000..e583c6e
 +        tcp_task.abort();
 +        udp_task.abort();
 +    }
++}
++
++struct Offline(AtomicUsize);
++
++#[async_trait::async_trait]
++impl concord_common::HostResolver for Offline {
++    async fn lookup(
++        &self,
++        _host: &str,
++        _version: concord_common::IpVersion,
++        _initiator: Initiator,
++    ) -> std::io::Result<concord_common::LookupIps> {
++        self.0.fetch_add(1, Ordering::SeqCst);
++        Err(std::io::ErrorKind::NotConnected.into())
++    }
++}
++
++#[tokio::test]
++async fn network_errors_exhaust_retries_but_allow_fresh_demand() {
++    for reset in [false, true] {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let mut config = node(port, "cn2");
++        config["server"] = json!("localhost");
++        let proxy = outbound(&config);
++        let offline = Arc::new(Offline(AtomicUsize::new(0)));
++        let mut env = test_env();
++        env.resolver = offline.clone();
++        let cx = DialCx::new(&env, Initiator::Proxy, None);
++        let dst = Address::new("192.0.2.1", 443);
++        tokio::time::pause();
++        let error = proxy.associate(&cx, &dst).await.err().unwrap();
++        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
++        tokio::time::sleep(Duration::from_secs(20)).await;
++        tokio::time::resume();
++        assert_eq!(offline.0.load(Ordering::SeqCst), 4);
++        if reset {
++            proxy.reset_sessions();
++        }
++        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let udp = socket.local_addr().unwrap().port();
++        let server = tokio::spawn(async move {
++            let (stream, _) = listener.accept().await.unwrap();
++            control(stream, port, udp, Arc::default()).await;
++        });
++        let responder = tokio::spawn(data_udp(socket, "cn2".into(), Arc::default()));
++        let env = test_env();
++        let cx = DialCx::new(&env, Initiator::Proxy, None);
++        let (a, b) = tokio::join!(proxy.associate(&cx, &dst), proxy.associate(&cx, &dst));
++        a.unwrap().close();
++        b.unwrap().close();
++        server.abort();
++        responder.abort();
++    }
++}
++
++#[tokio::test]
++async fn server_rejection_stops_authentication_even_after_reset() {
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let proxy = outbound(&node(listener.local_addr().unwrap().port(), "cn2"));
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Proxy, None);
++    let server = tokio::spawn(async move {
++        let (mut stream, _) = listener.accept().await.unwrap();
++        stream.read_u32().await.unwrap();
++        wire::read_message(&mut stream).await.unwrap();
++        stream.write_all(&wire::frame(4, 4, 0, &[])).await.unwrap();
++    });
++    for _ in 0..2 {
++        let error = proxy
++            .resolve_udp(&cx, "rejected.test")
++            .await
++            .unwrap()
++            .unwrap_err();
++        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
++        proxy.reset_sessions();
++    }
++    server.await.unwrap();
++}
++
++#[tokio::test]
++async fn shared_dns_survives_cancellation_and_evicts_only_old_answers() {
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let port = listener.local_addr().unwrap().port();
++    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let udp = socket.local_addr().unwrap().port();
++    let server = tokio::spawn(async move {
++        let (stream, _) = listener.accept().await.unwrap();
++        control(stream, port, udp, Arc::default()).await;
++    });
++    let proxy = outbound(&node(port, "cn2"));
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Proxy, None);
++    let mut first = proxy.resolve_udp(&cx, "cancel.test");
++    let mut bytes = [0; 2048];
++    tokio::select! {
++        _ = &mut first => panic!("query completed before UDP acknowledgement"),
++        datagram = socket.recv_from(&mut bytes) => { datagram.unwrap(); }
++    }
++    let mut follower = proxy.resolve_udp(&cx, "cancel.test");
++    assert!(futures_util::poll!(&mut follower).is_pending());
++    drop(first);
++    let count = Arc::new(AtomicUsize::new(0));
++    let responder = tokio::spawn(data_udp(socket, "cn2".into(), count.clone()));
++    follower.await.unwrap().unwrap();
++    let replies = futures_util::future::join_all((0..16).map(|i| {
++        proxy.resolve_udp(
++            &cx,
++            if i % 2 == 0 {
++                "SAME.test."
++            } else {
++                "same.test"
++            },
++        )
++    }))
++    .await;
++    for answer in replies {
++        let ip = answer.unwrap().unwrap().addr;
++        assert_eq!(ip.to_string(), "198.51.100.77");
++    }
++    assert_eq!(count.load(Ordering::SeqCst), 2);
++    for n in 0..255 {
++        proxy
++            .resolve_udp(&cx, &format!("name{n}.test"))
++            .await
++            .unwrap()
++            .unwrap();
++    }
++    for n in 242..255 {
++        proxy
++            .resolve_udp(&cx, &format!("name{n}.test"))
++            .await
++            .unwrap()
++            .unwrap();
++    }
++    assert_eq!(count.load(Ordering::SeqCst), 257);
++    server.abort();
++    responder.abort();
 +}
 diff --git a/crates/proxy/src/custom/qyproxy/wire.rs b/crates/proxy/src/custom/qyproxy/wire.rs
 new file mode 100644
@@ -2565,10 +2918,10 @@ index 0000000..78cf0c7
 +}
 diff --git a/crates/proxy/src/custom/stream.rs b/crates/proxy/src/custom/stream.rs
 new file mode 100644
-index 0000000..6b54c38
+index 0000000..2ba0744
 --- /dev/null
 +++ b/crates/proxy/src/custom/stream.rs
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,179 @@
 +use std::future::Future;
 +use std::io;
 +use std::pin::Pin;
@@ -2610,6 +2963,9 @@ index 0000000..6b54c38
 +        buf: &mut ReadBuf<'_>,
 +    ) -> Poll<io::Result<()>> {
 +        closed(&mut self.stop, cx)?;
++        if self.key == [0; 8] {
++            return Pin::new(&mut self.inner).poll_read(cx, buf);
++        }
 +        let start = buf.filled().len();
 +        ready!(Pin::new(&mut self.inner).poll_read(cx, buf))?;
 +        let Some(data) = buf.filled_mut().get_mut(start..) else {
@@ -2654,6 +3010,9 @@ index 0000000..6b54c38
 +        data: &[u8],
 +    ) -> Poll<io::Result<usize>> {
 +        ready!(self.drain(cx))?;
++        if self.key == [0; 8] {
++            return Pin::new(&mut self.inner).poll_write(cx, data);
++        }
 +        let this = &mut *self;
 +        this.scratch.extend(data.iter().take(32768));
 +        xor(&mut this.scratch, &this.key, this.offset);
@@ -2744,10 +3103,10 @@ index 0000000..6b54c38
 +}
 diff --git a/crates/proxy/src/custom/tests.rs b/crates/proxy/src/custom/tests.rs
 new file mode 100644
-index 0000000..bd04c3e
+index 0000000..759544a
 --- /dev/null
 +++ b/crates/proxy/src/custom/tests.rs
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,403 @@
 +#![allow(
 +    clippy::unwrap_used,
 +    clippy::expect_used,
@@ -2760,6 +3119,8 @@ index 0000000..bd04c3e
 +use concord_common::{Address, DialCx, Initiator};
 +use concord_config::proxy::{UuSniOpts, VkS6Opts};
 +use serde_json::json;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
 +use std::time::Duration;
 +use tokio::io::{AsyncReadExt, AsyncWriteExt};
 +use tokio::net::TcpListener;
@@ -2956,6 +3317,24 @@ index 0000000..bd04c3e
 +    }
 +}
 +
++struct LoopbackResolver(AtomicUsize);
++
++#[async_trait::async_trait]
++impl concord_common::HostResolver for LoopbackResolver {
++    async fn lookup(
++        &self,
++        host: &str,
++        _version: concord_common::IpVersion,
++        _initiator: Initiator,
++    ) -> std::io::Result<concord_common::LookupIps> {
++        assert_eq!(host, "cmcc.test");
++        self.0.fetch_add(1, Ordering::SeqCst);
++        let mut ips = concord_common::LookupIps::default();
++        ips.v4.push(std::net::IpAddr::from([127, 0, 0, 1]));
++        Ok(ips)
++    }
++}
++
 +#[tokio::test]
 +async fn cmcc_private_methods_transform_tcp_and_entire_udp_packets() {
 +    use concord_common::PacketBuf;
@@ -2997,7 +3376,9 @@ index 0000000..bd04c3e
 +                io.read_exact(&mut request).await.unwrap();
 +                assert_eq!(request, [5, expected_command, 0]);
 +                let target = crate::addr_codec::SOCKS.read(&mut io).await.unwrap();
-+                let bound = if expected_command == 3 {
++                let bound = if expected_command == 3 && method == 0x82 {
++                    Address::new("0.0.0.0", relay.port())
++                } else if expected_command == 3 {
 +                    Address::Socket(relay)
 +                } else {
 +                    Address::new("0.0.0.0", 0)
@@ -3034,9 +3415,11 @@ index 0000000..bd04c3e
 +            udp.send_to(&bytes[..n], source).await.unwrap();
 +        });
 +        let proxy = outbound(
-+            &json!({"name":"cmcc","type":"socks5","server":"127.0.0.1","port":port,"username":"1234567899876543210","password":"pAssWord","cmcc-auth-method":method,"udp":true}),
++            &json!({"name":"cmcc","type":"socks5","server":"cmcc.test","port":port,"username":"1234567899876543210","password":"pAssWord","cmcc-auth-method":method,"udp":true}),
 +        );
-+        let env = test_env();
++        let resolver = Arc::new(LoopbackResolver(AtomicUsize::new(0)));
++        let mut env = test_env();
++        env.resolver = resolver.clone();
 +        let cx = DialCx::new(&env, Initiator::Proxy, None);
 +        let mut stream = proxy
 +            .connect(&cx, &Address::new("192.0.2.1", 443))
@@ -3052,6 +3435,7 @@ index 0000000..bd04c3e
 +            .associate(&cx, &Address::new("192.0.2.2", 3478))
 +            .await
 +            .unwrap();
++        assert_eq!(resolver.0.load(Ordering::SeqCst), 2);
 +        let mut packet = PacketBuf::take();
 +        packet.extend_from_slice(b"udp-clear");
 +        session
@@ -3073,6 +3457,59 @@ index 0000000..bd04c3e
 +            .unwrap();
 +    }
 +}
++
++#[tokio::test]
++async fn zero_mask_forwards_immediately_and_still_observes_cancellation() {
++    let (raw, mut peer) = tokio::io::duplex(8);
++    let stop = CancellationToken::new();
++    let mut stream = XorStream::new(Box::new(raw), [0; 8], [0; 8], Some(stop.clone()));
++    stream.write_all(b"zero").await.unwrap();
++    let mut data = [0; 4];
++    tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut data))
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(&data, b"zero");
++    peer.write_all(b"read").await.unwrap();
++    stream.read_exact(&mut data).await.unwrap();
++    assert_eq!(&data, b"read");
++    stop.cancel();
++    assert_eq!(
++        stream.read_u8().await.unwrap_err().kind(),
++        std::io::ErrorKind::ConnectionAborted
++    );
++    assert_eq!(
++        stream.write_u8(1).await.unwrap_err().kind(),
++        std::io::ErrorKind::ConnectionAborted
++    );
++}
++
++#[tokio::test]
++async fn vks6_retries_a_distinct_port_before_sending_credentials() {
++    let (listener, blocked) = loop {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let socket = tokio::net::TcpSocket::new_v4().unwrap();
++        if port < u16::MAX && socket.bind(([127, 0, 0, 1], port + 1).into()).is_ok() {
++            break (listener, socket);
++        }
++    };
++    let opts = VkS6Opts {
++        server: "127.0.0.1".into(),
++        port: listener.local_addr().unwrap().port(),
++        port_end: blocked.local_addr().unwrap().port(),
++        username: "u".into(),
++        password: "p".into(),
++    };
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Proxy, None);
++    let egress = crate::node::Egress::new("vk", &Default::default());
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
++    let stream = download::dial_vk(&egress, &cx, &opts, opts.port_end, deadline)
++        .await
++        .unwrap();
++    assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
++}
 diff --git a/crates/proxy/src/lib.rs b/crates/proxy/src/lib.rs
 index 76fb20c..c574324 100644
 --- a/crates/proxy/src/lib.rs
@@ -3086,10 +3523,10 @@ index 76fb20c..c574324 100644
  mod direct;
  mod dns;
 diff --git a/crates/proxy/src/socks5.rs b/crates/proxy/src/socks5.rs
-index 0218917..7e3a35e 100644
+index 0218917..30ea9ba 100644
 --- a/crates/proxy/src/socks5.rs
 +++ b/crates/proxy/src/socks5.rs
-@@ -88,9 +88,37 @@ struct Socks5 {
+@@ -88,9 +88,36 @@ struct Socks5 {
      info: OutboundInfo,
      link: Link,
      auth: Option<(String, String)>,
@@ -3097,15 +3534,14 @@ index 0218917..7e3a35e 100644
  }
  
  impl Socks5 {
-+    async fn open(&self, cx: &DialCx<'_>) -> io::Result<BoxStream> {
-+        let stream = self.link.open(cx).await?;
-+        Ok(if self.cmcc.is_some() {
++    fn wrap(&self, stream: BoxStream) -> BoxStream {
++        if self.cmcc.is_some() {
 +            Box::new(crate::custom::XorStream::new(
 +                stream, [0; 8], [0xff; 8], None,
 +            ))
 +        } else {
 +            stream
-+        })
++        }
 +    }
 +
 +    async fn handshake(
@@ -3127,23 +3563,25 @@ index 0218917..7e3a35e 100644
      fn user(&self) -> Option<(&str, &str)> {
          self.auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()))
      }
-@@ -107,8 +135,8 @@ impl Outbound for Socks5 {
+@@ -107,8 +134,8 @@ impl Outbound for Socks5 {
      }
  
      async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
 -        let mut stream = self.link.open(cx).await?;
 -        client_handshake(&mut stream, CMD_CONNECT, dst, self.user()).await?;
-+        let mut stream = self.open(cx).await?;
++        let mut stream = self.wrap(self.link.open(cx).await?);
 +        self.handshake(&mut stream, CMD_CONNECT, dst).await?;
          Ok(stream)
      }
  
-@@ -117,9 +145,10 @@ impl Outbound for Socks5 {
+@@ -117,16 +144,19 @@ impl Outbound for Socks5 {
          cx: &DialCx<'_>,
          _hint: &Address,
      ) -> io::Result<Arc<dyn PacketSession>> {
 -        let mut control = self.link.open(cx).await?;
-+        let mut control = self.open(cx).await?;
++        let stream = self.link.open(cx).await?;
++        let peer = stream.peer_addr();
++        let mut control = self.wrap(stream);
          let unspecified = Address::Socket(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
 -        let bound = client_handshake(&mut control, CMD_UDP_ASSOCIATE, &unspecified, self.user())
 +        let bound = self
@@ -3151,7 +3589,15 @@ index 0218917..7e3a35e 100644
              .await
              .map_err(|err| fail(format!("client handshake error: {err}")))?;
          let Address::Socket(mut relay) = bound else {
-@@ -136,7 +165,16 @@ impl Outbound for Socks5 {
+             return Err(fail("invalid UDP bind address"));
+         };
+         if relay.ip().is_unspecified() {
+-            relay.set_ip(self.server_ip(cx, control.peer_addr()).await?);
++            relay.set_ip(self.server_ip(cx, peer).await?);
+         }
+         let closed = Arc::new(AtomicBool::new(false));
+         let flag = closed.clone();
+@@ -136,7 +166,16 @@ impl Outbound for Socks5 {
              flag.store(true, Ordering::Relaxed);
          });
          let watch = Watch::new(closed, task);
@@ -3169,7 +3615,7 @@ index 0218917..7e3a35e 100644
          Ok(Arc::new(session))
      }
  }
-@@ -162,7 +200,9 @@ impl Socks5 {
+@@ -162,7 +201,9 @@ impl Socks5 {
      }
  }
  
@@ -3180,7 +3626,7 @@ index 0218917..7e3a35e 100644
  
  impl Encoder for Socks5Udp {
      fn headroom(&self) -> usize {
-@@ -171,10 +211,18 @@ impl Encoder for Socks5Udp {
+@@ -171,10 +212,18 @@ impl Encoder for Socks5Udp {
  
      fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
          write_udp_header(dst, pkt.prepend(3 + SOCKS.len(dst)))?;
@@ -3199,7 +3645,7 @@ index 0218917..7e3a35e 100644
          Some(write_udp_header(dst, head))
      }
  }
-@@ -233,6 +281,7 @@ pub(crate) fn build(
+@@ -233,6 +282,7 @@ pub(crate) fn build(
          ),
          link,
          auth,
@@ -3207,7 +3653,7 @@ index 0218917..7e3a35e 100644
      }))
  }
  
-@@ -719,16 +768,19 @@ mod tests {
+@@ -719,16 +769,19 @@ mod tests {
              Address::new("example.com", 80),
          ] {
              let mut whole = PacketBuf::from_slice(b"payload");
@@ -3230,7 +3676,7 @@ index 0218917..7e3a35e 100644
          let mut pkt = PacketBuf::with_headroom(codec.headroom());
          pkt.extend_from_slice(b"data");
          codec
-@@ -747,7 +799,7 @@ mod tests {
+@@ -747,7 +800,7 @@ mod tests {
  
      #[test]
      fn the_largest_datagram_to_a_255_byte_domain_keeps_its_payload() {
