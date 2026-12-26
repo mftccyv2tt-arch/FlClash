@@ -352,24 +352,6 @@ rule-providers:
   });
 
   group('proxies and groups', () {
-    test('imports custom nodes without dropping protocol options', () {
-      final config = _read('''
-proxies:
-  - {name: CN2, type: qyproxy, server: node.example, port: 7025, role: cn2, username: u, password: p, sn: device, game-id: 1, server-id: 2}
-  - {name: UU, type: uusni, server: 203.0.113.10, port: 5556, obfs-key: 0, sni-crypt: false}
-  - {name: VK, type: vk-s6, server: 203.0.113.10, port: 8050, port-end: 8150, username: u, password: p}
-  - {name: CMCC, type: socks5, server: node.example, port: 1080, cmcc-auth-method: '0x82', username: u, password: p}
-''');
-      expect(config.skipped, 0);
-      final nodes = config.proxies;
-      expect(nodes, hasLength(4));
-      expect(nodes[0]['role'], 'cn2');
-      expect(nodes[1]['obfs-key'], 0);
-      expect(nodes[1]['sni-crypt'], isFalse);
-      expect(nodes[2]['port-end'], 8150);
-      expect(nodes[3]['cmcc-auth-method'], '0x82');
-    });
-
     test('keeps a proxy the app holds as it is under the app name', () {
       final config = _read(
         '''

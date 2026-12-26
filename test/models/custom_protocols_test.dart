@@ -1,6 +1,8 @@
 import 'dart:convert';
 
+import 'package:fl_clash/common/yaml_writer.dart';
 import 'package:fl_clash/enum/enum.dart';
+import 'package:fl_clash/models/custom_profile_import.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -48,6 +50,25 @@ void main() {
       'udp': true,
     },
   ];
+
+  test('imports custom nodes without dropping protocol options', () {
+    final config = readCustomProfileImport((
+      bytes: utf8.encode(writeYaml({'proxies': definitions})),
+      app: (
+        capabilities: const CoreCapabilities.everything(),
+        ruleBaseTargets: RuleTarget.baseTargetNames,
+        profileLabels: {},
+        providerNames: {},
+        profileSources: {},
+        ruleProviderLabels: {},
+        ruleProviderSources: {},
+        proxies: [],
+        groupNames: {},
+      ),
+    ));
+    expect(config.skipped, 0);
+    expect(config.proxies, definitions);
+  });
 
   for (final definition in definitions) {
     test('${definition['type']} keeps all protocol fields through backup', () {
