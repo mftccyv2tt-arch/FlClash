@@ -346,6 +346,11 @@ Object? _comparable(Map<String, dynamic> definition) =>
 
 List<Object?>? _identityOf(Map<String, dynamic> definition) {
   final proxy = CustomProxy(id: 0, definition: definition);
+  if (proxy.type == 'qyproxy' ||
+      proxy.type == 'vk-s6' ||
+      (proxy.type == 'socks5' && definition.containsKey('cmcc-auth-method'))) {
+    return null;
+  }
   final server = proxy.server;
   final account = [
     for (final key in proxy.accountKeys) proxy.valueOf(key)?.toString(),

@@ -51,9 +51,22 @@ void main() {
     },
   ];
 
-  test('imports custom nodes without dropping protocol options', () {
-    final config = readCustomProfileImport((
-      bytes: utf8.encode(writeYaml({'proxies': definitions})),
+  CustomProfileImport read(
+    List<Map<String, dynamic>> nodes, {
+    List<Map<String, dynamic>> existing = const [],
+  }) {
+    final document = {
+      'proxies': nodes,
+      'proxy-groups': [
+        {
+          'name': 'Group',
+          'type': 'select',
+          'proxies': [for (final node in nodes) node['name']],
+        },
+      ],
+    };
+    return readCustomProfileImport((
+      bytes: utf8.encode(writeYaml(document)),
       app: (
         capabilities: const CoreCapabilities.everything(),
         ruleBaseTargets: RuleTarget.baseTargetNames,
@@ -62,12 +75,52 @@ void main() {
         profileSources: {},
         ruleProviderLabels: {},
         ruleProviderSources: {},
-        proxies: [],
+        proxies: existing,
         groupNames: {},
       ),
     ));
+  }
+
+  test('imports custom nodes without dropping protocol options', () {
+    final config = read(definitions);
     expect(config.skipped, 0);
     expect(config.proxies, definitions);
+  });
+
+  test('unchanged custom nodes keep their names on re-import', () {
+    final config = read(definitions, existing: definitions);
+    expect(config.proxies, isEmpty);
+    expect(config.proxyGroups.single.proxies, ['CN2', 'UU', 'VK', 'CMCC']);
+  });
+
+  for (final (index, field, value) in <(int, String, Object)>[
+    (0, 'role', 'cn2'),
+    (0, 'game-id', 789),
+    (0, 'server-id', 987),
+    (0, 'game-area', 'us'),
+    (1, 'obfs-key', 42),
+    (2, 'port-end', 8100),
+    (3, 'cmcc-auth-method', '0x80'),
+    (3, 'udp', false),
+  ]) {
+    test('a changed $field gets a separate node and group reference', () {
+      final old = definitions[index];
+      final next = {...old, field: value};
+      final config = read([next], existing: [old]);
+      final name = '${old['name']}-01';
+      expect(config.proxies.single, {...next, 'name': name});
+      expect(config.proxyGroups.single.proxies, [name]);
+    });
+  }
+
+  test('ordinary SOCKS5 and CMCC stay distinct in either order', () {
+    final cmcc = definitions[3];
+    final plain = {...cmcc}..remove('cmcc-auth-method');
+    for (final (old, next) in [(plain, cmcc), (cmcc, plain)]) {
+      final config = read([next], existing: [old]);
+      expect(config.proxies.single, {...next, 'name': 'CMCC-01'});
+      expect(config.proxyGroups.single.proxies, ['CMCC-01']);
+    }
   });
 
   for (final definition in definitions) {
