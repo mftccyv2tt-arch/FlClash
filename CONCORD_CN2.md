@@ -1,6 +1,6 @@
 # FlClash 特供版：Concord 定制协议
 
-客户端基于 FlClash v0.9.6 正式版，保留 Android 包名 `com.follow.clash.dev`
+客户端基于 FlClash v0.9.7 正式版，保留 Android 包名 `com.follow.clash.dev`
 及固定签名配置，构建 Android arm64 APK 和 Windows x64 安装版 EXE。
 
 | 协议 | YAML 入口 | 范围 |
@@ -24,9 +24,9 @@ Concord 固定到 `patches/concord-cn2.json` 中的上游提交，定制部分�
 git submodule update --init --recursive
 python3 tool/apply_concord_cn2.py
 flutter pub get
-dart tool/package.dart android --env stable --tag v0.9.6 --arch arm64
+dart tool/package.dart android --env stable --tag v0.9.7 --arch arm64
 # Windows 主机：
-dart tool/package.dart windows --env stable --tag v0.9.6 --arch amd64 --targets exe
+dart tool/package.dart windows --env stable --tag v0.9.7 --arch amd64 --targets exe
 ```
 
 使用上游要求的 Flutter、Rust、Go 和平台编译工具链。Android 特供版通过
