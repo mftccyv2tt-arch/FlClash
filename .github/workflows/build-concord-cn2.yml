@@ -16,11 +16,13 @@ env:
   CI: 'true'
   FLUTTER_SUPPRESS_ANALYTICS: 'true'
   DART_SUPPRESS_ANALYTICS: 'true'
-  FLUTTER_VERSION: '3.50.2'
+  FLUTTER_VERSION: '3.50.3'
   RUSTUP_TOOLCHAIN: '1.100.0'
   GO_VERSION: '1.27.3'
   FLCLASH_SPECIAL_EDITION: 'true'
   CARGO_INCREMENTAL: '0'
+  CA_BUNDLE: cacert-2026-09-25.pem
+  CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
 
 jobs:
   core:
@@ -52,7 +54,7 @@ jobs:
           cache-directories: .dart_tool/hooks_runner
           workspaces: |
             concord
-            plugins/rust_api/rust
+            plugins/native/rust
             services/helper
       - name: Check formatting
         working-directory: concord
@@ -142,6 +144,15 @@ jobs:
           cache-read-only: false
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev cmake clang libclang-dev ninja-build
+      - &fetch-ca
+        name: Fetch CA certificates
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=concord/assets/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+
       - name: Prepare fixed signing
         env:
           SPECIAL_ANDROID_KEYSTORE: ${{ secrets.SPECIAL_ANDROID_KEYSTORE }}
@@ -152,7 +163,7 @@ jobs:
       - name: Build APK
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-        run: dart tool/package.dart android --env stable --tag v0.9.6 --arch arm64 -v
+        run: dart tool/package.dart android --env stable --tag v0.9.7 --arch arm64 -v
       - name: Verify APK identity, ABI and native core
         shell: bash
         run: |
@@ -163,7 +174,7 @@ jobs:
           "$aapt" dump badging "${apks[0]}" | grep -F "package: name='com.follow.clash.dev'"
           unzip -Z1 "${apks[0]}" > "$RUNNER_TEMP/apk-files.txt"
           test "$(sed -n 's@^lib/\([^/]*\)/.*@\1@p' "$RUNNER_TEMP/apk-files.txt" | sort -u)" = arm64-v8a
-          for library in libconcord.so libcore_jni.so libconcord_tsnet.so librust_api.so; do
+          for library in libconcord.so libcore_jni.so libconcord_tsnet.so libnative.so; do
             grep -Fx "lib/arm64-v8a/$library" "$RUNNER_TEMP/apk-files.txt"
           done
           python3 tool/special_android_signing.py verify "${apks[0]}"
@@ -206,14 +217,15 @@ jobs:
       - name: Test custom protocols on Windows
         working-directory: concord
         run: 'cargo test --locked -p concord-proxy --lib custom::'
+      - *fetch-ca
       - name: Build installer
-        run: dart tool/package.dart windows --env stable --tag v0.9.6 --arch amd64 --targets exe -v
+        run: dart tool/package.dart windows --env stable --tag v0.9.7 --arch amd64 --targets exe -v
       - name: Verify Windows bundle and installer
         shell: bash
         run: |
           set -euo pipefail
           bundle=build/windows/x64/runner/Release
-          for required in FlClash.exe FlClashCore.exe FlClashHelperService.exe concord_tsnet.dll rust_api.dll manifest.json; do
+          for required in FlClash.exe FlClashCore.exe FlClashHelperService.exe concord_tsnet.dll native.dll manifest.json; do
             test -s "$bundle/$required"
           done
           mapfile -t installers < <(find dist -maxdepth 1 -name '*-windows-amd64-setup.exe' -type f)
@@ -262,4 +274,4 @@ jobs:
           fi
           gh release create "$tag" dist/*.apk dist/*-windows-amd64-setup.exe dist/SHA256SUMS dist/SIGNING_CERTIFICATE_SHA256 \
             "${flags[@]}" --title "$title" \
-            --notes '基于 FlClash v0.9.6 正式版，Concord 原生支持 QyProxy/CN2、CMCC、UU SNI 和 VK S6。Android arm64 APK 保留原包名和固定签名，Windows x64 提供 EXE 安装包。已通过模拟节点测试，真机和实际节点互通尚未验证。'
+            --notes '基于 FlClash v0.9.7 正式版，Concord 原生支持 QyProxy/CN2、CMCC、UU SNI 和 VK S6。Android arm64 APK 保留原包名和固定签名，Windows x64 提供 EXE 安装包。已通过模拟节点测试，真机和实际节点互通尚未验证。'
